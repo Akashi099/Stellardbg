@@ -1,0 +1,395 @@
+#![recursion_limit = "256"]
+use clap::{CommandFactory, Parser};
+use clap_complete::generate;
+use stellardbg::cli::{Cli, Commands, Verbosity};
+use stellardbg::ui::formatter::Formatter;
+use std::io;
+
+fn verbosity_to_level(v: Verbosity) -> u8 {
+    match v {
+        Verbosity::Quiet => 0,
+        Verbosity::Normal => 1,
+        Verbosity::Verbose => 2,
+    }
+}
+
+fn initialize_tracing(verbosity: Verbosity) {
+    let log_level = verbosity.to_log_level();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| format!("stellardbg={}", log_level).into());
+
+    let use_json = std::env::var("SOROBAN_DEBUG_JSON").is_ok();
+
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .with_level(true)
+        .with_env_filter(env_filter);
+
+    if use_json {
+        subscriber.json().init();
+    } else {
+        subscriber.init();
+    }
+}
+
+fn print_deprecation_warning(deprecated_flag: &str, new_flag: &str) {
+    eprintln!(
+        "{}",
+        Formatter::warning(format!(
+            " Flag '{}' is deprecated. Please use '{}' instead.",
+            deprecated_flag, new_flag
+        ))
+    );
+}
+
+fn handle_deprecations(cli: &mut Cli) {
+    match &mut cli.command {
+        Some(Commands::Run(args)) => {
+            if let Some(wasm) = args.wasm.take() {
+                print_deprecation_warning("--wasm", "--contract");
+                args.contract = Some(wasm);
+            }
+            if let Some(snapshot) = args.snapshot.take() {
+                print_deprecation_warning("--snapshot", "--network-snapshot");
+                args.network_snapshot = Some(snapshot);
+            }
+        }
+        Some(Commands::Interactive(args)) => {
+            if let Some(wasm) = args.wasm.take() {
+                print_deprecation_warning("--wasm", "--contract");
+                args.contract = wasm;
+            }
+            if let Some(snapshot) = args.snapshot.take() {
+                print_deprecation_warning("--snapshot", "--network-snapshot");
+                args.network_snapshot = Some(snapshot);
+            }
+        }
+        Some(Commands::Inspect(args)) => {
+            if let Some(wasm) = args.wasm.take() {
+                print_deprecation_warning("--wasm", "--contract");
+                args.contract = wasm;
+            }
+        }
+        Some(Commands::Optimize(args)) => {
+            if let Some(wasm) = args.wasm.take() {
+                print_deprecation_warning("--wasm", "--contract");
+                args.contract = wasm;
+            }
+            if let Some(snapshot) = args.snapshot.take() {
+                print_deprecation_warning("--snapshot", "--network-snapshot");
+                args.network_snapshot = Some(snapshot);
+            }
+        }
+        Some(Commands::Profile(args)) => {
+            if let Some(wasm) = args.wasm.take() {
+                print_deprecation_warning("--wasm", "--contract");
+                args.contract = wasm;
+            }
+        }
+        Some(Commands::Repl(args)) => {
+            if let Some(wasm) = args.wasm.take() {
+                print_deprecation_warning("--wasm", "--contract");
+                args.contract = wasm;
+            }
+            if let Some(snapshot) = args.snapshot.take() {
+                print_deprecation_warning("--snapshot", "--network-snapshot");
+                args.network_snapshot = Some(snapshot);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn banner_text() -> String {
+    format!(
+        "  ____                  _\n / ___|  ___  _ __ ___ | |__   __ _ _ __\n \\___ \\ / _ \\| '__/ _ \\| '_ \\ / _` | '_ \\\n  ___) | (_) | | | (_) | |_) | (_| | | | |\n |____/ \\___/|_|  \\___/|_.__/ \\__,_|_| |_|  stellardbg v{}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn print_banner() {
+    println!("{}", banner_text());
+}
+
+fn env_var_disables_banner(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+fn should_show_banner_with(args: &Cli, is_interactive: bool, no_banner_env: Option<&str>) -> bool {
+    is_interactive && !args.no_banner && !env_var_disables_banner(no_banner_env)
+}
+
+fn should_show_banner(args: &Cli) -> bool {
+    let no_banner_env = std::env::var("NO_BANNER").ok();
+    should_show_banner_with(
+        args,
+        atty::is(atty::Stream::Stdout),
+        no_banner_env.as_deref(),
+    )
+}
+
+fn main() -> miette::Result<()> {
+    Formatter::configure_colors_from_env();
+
+    let mut cli = Cli::parse();
+    if let Some(ref history_file) = cli.history_file {
+        std::env::set_var("SOROBAN_DEBUG_HISTORY_FILE", history_file);
+    }
+    if should_show_banner(&cli) {
+        print_banner();
+    }
+    handle_deprecations(&mut cli);
+
+    let run_json_output_requested = matches!(
+        cli.command.as_ref(),
+        Some(Commands::Run(args))
+            if args.output_format == stellardbg::cli::args::OutputFormat::Json
+                || args.json
+                || args
+                    .format
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("json"))
+    );
+    let verbosity = cli.verbosity();
+
+    Formatter::set_verbosity(verbosity_to_level(verbosity));
+    initialize_tracing(verbosity);
+
+    // Load community plugins at startup unless disabled via env var.
+    let _ = stellardbg::plugin::registry::init_global_plugin_registry();
+
+    let config = stellardbg::config::Config::load_or_default();
+
+    let result = match cli.command {
+        Some(Commands::Run(mut args)) => {
+            args.merge_config(&config);
+            stellardbg::cli::commands::run(args, verbosity)
+        }
+        Some(Commands::Interactive(mut args)) => {
+            args.merge_config(&config);
+            stellardbg::cli::commands::interactive(args, verbosity)
+        }
+        Some(Commands::Tui(args)) => stellardbg::cli::commands::tui(args, verbosity),
+        Some(Commands::Inspect(args)) => stellardbg::cli::commands::inspect(args, verbosity),
+        Some(Commands::Optimize(args)) => {
+            stellardbg::cli::commands::optimize(args, verbosity)
+        }
+        Some(Commands::UpgradeCheck(args)) => stellardbg::cli::commands::upgrade_check(args),
+        Some(Commands::Compare(args)) => stellardbg::cli::commands::compare(args),
+        Some(Commands::Replay(args)) => stellardbg::cli::commands::replay(args, verbosity),
+        Some(Commands::Completions(args)) => {
+            let mut cmd = Cli::command();
+            generate(args.shell, &mut cmd, "stellardbg", &mut io::stdout());
+            Ok(())
+        }
+        Some(Commands::Profile(args)) => stellardbg::cli::commands::profile(args),
+        Some(Commands::Symbolic(args)) => {
+            stellardbg::cli::commands::symbolic(args, verbosity)
+        }
+        Some(Commands::Server(args)) => stellardbg::cli::commands::server(args),
+        Some(Commands::Remote(args)) => stellardbg::cli::commands::remote(args, verbosity),
+        Some(Commands::Analyze(args)) => stellardbg::cli::commands::analyze(args, verbosity),
+        Some(Commands::Scenario(args)) => {
+            stellardbg::cli::commands::scenario(args, verbosity)
+        }
+        Some(Commands::Doctor(args)) => stellardbg::cli::commands::doctor(args),
+        Some(Commands::HistoryPrune(args)) => stellardbg::cli::commands::history_prune(args),
+        Some(Commands::Repl(mut args)) => {
+            args.merge_config(&config);
+            tokio::runtime::Runtime::new()
+                .map_err(|e: std::io::Error| miette::miette!(e))
+                .and_then(|rt| rt.block_on(stellardbg::cli::commands::repl(args)))
+        }
+        Some(Commands::External(argv)) => {
+            if argv.is_empty() {
+                return Err(miette::miette!("Missing plugin subcommand"));
+            }
+
+            let command = &argv[0];
+            let args = argv[1..].to_vec();
+
+            match stellardbg::plugin::registry::execute_global_command(command, &args) {
+                Ok(Some(output)) => {
+                    println!("{}", output);
+                    Ok(())
+                }
+                Ok(None) => {
+                    // If no plugin registered a command, try treating this as a formatter invocation.
+                    if let Ok(Some(formatted)) =
+                        stellardbg::plugin::registry::format_global_output(
+                            command,
+                            &args.join(" "),
+                        )
+                    {
+                        println!("{}", formatted);
+                        return Ok(());
+                    }
+
+                    let available = stellardbg::plugin::registry::global_commands();
+                    let formatters = stellardbg::plugin::registry::global_formatters();
+                    let mut message = format!("Unknown command: '{command}'");
+                    if !available.is_empty() {
+                        message.push_str("\n\nAvailable plugin commands:\n");
+                        for cmd in available {
+                            message.push_str(&format!("  - {}: {}\n", cmd.name, cmd.description));
+                        }
+                    }
+                    if !formatters.is_empty() {
+                        message.push_str("\nAvailable plugin formatters:\n");
+                        for fmt in formatters {
+                            message.push_str(&format!("  - {}\n", fmt.name));
+                        }
+                    }
+
+                    let command_conflicts =
+                        stellardbg::plugin::registry::global_command_conflicts();
+                    if !command_conflicts.is_empty() {
+                        let mut conflict_entries: Vec<_> = command_conflicts.iter().collect();
+                        conflict_entries.sort_by_key(|(a, _)| *a);
+                        message.push_str("\nPlugin command collisions detected:\n");
+                        for (cmd, providers) in conflict_entries {
+                            if providers.len() > 1 {
+                                message.push_str(&format!(
+                                    "  - {}: winner {} ignored {}\n",
+                                    cmd,
+                                    providers[0],
+                                    providers[1..].join(", ")
+                                ));
+                            }
+                        }
+                    }
+
+                    let formatter_conflicts =
+                        stellardbg::plugin::registry::global_formatter_conflicts();
+                    if !formatter_conflicts.is_empty() {
+                        let mut conflict_entries: Vec<_> = formatter_conflicts.iter().collect();
+                        conflict_entries.sort_by_key(|(a, _)| *a);
+                        message.push_str("\nPlugin formatter collisions detected:\n");
+                        for (formatter, providers) in conflict_entries {
+                            if providers.len() > 1 {
+                                message.push_str(&format!(
+                                    "  - {}: winner {} ignored {}\n",
+                                    formatter,
+                                    providers[0],
+                                    providers[1..].join(", ")
+                                ));
+                            }
+                        }
+                    }
+                    Err(stellardbg::DebuggerError::ExecutionError(message).into())
+                }
+                Err(e) => {
+                    Err(stellardbg::DebuggerError::ExecutionError(e.to_string()).into())
+                }
+            }
+        }
+        None => {
+            if let Some(path) = cli.list_functions {
+                return stellardbg::cli::commands::inspect(
+                    stellardbg::cli::args::InspectArgs {
+                        contract: path,
+                        wasm: None,
+                        functions: true,
+                        metadata: false,
+                        format: stellardbg::cli::args::OutputFormat::Pretty,
+                        source_map_diagnostics: false,
+                        source_map_limit: 20,
+                        expected_hash: None,
+                        dependency_graph: None,
+                    },
+                    verbosity,
+                );
+            }
+            if cli.budget_trend {
+                stellardbg::cli::commands::show_budget_trend(
+                    cli.trend_contract.as_deref(),
+                    cli.trend_function.as_deref(),
+                    stellardbg::history::RegressionConfig {
+                        threshold_pct: cli.trend_regression_threshold_pct,
+                        lookback: cli.trend_regression_lookback,
+                        smoothing_window: cli.trend_regression_smoothing,
+                    },
+                )
+            } else {
+                let mut cmd = Cli::command();
+                cmd.print_help().map_err(|e| miette::miette!(e))?;
+                tracing::info!("");
+                Ok(())
+            }
+        }
+    };
+
+    if let Err(err) = result {
+        if run_json_output_requested {
+            let mut message = err.to_string();
+            if let Some(help) = err.help() {
+                message.push_str(&format!(" | hint: {}", help));
+            }
+            let output = stellardbg::output::VersionedOutput::<serde_json::Value>::error(
+                "run", message,
+            );
+            if let Ok(json) = serde_json::to_string_pretty(&output) {
+                println!("{}", json);
+            }
+        }
+        tracing::error!(
+            "{}",
+            Formatter::error(format!("Error handling deprecations: {err:#}"))
+        );
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_cli(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).expect("failed to parse cli args")
+    }
+
+    #[test]
+    fn banner_contains_project_name_and_version() {
+        let banner = banner_text();
+        assert!(banner.contains("stellardbg"));
+        assert!(banner.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn banner_is_max_five_lines_tall() {
+        let banner = banner_text();
+        assert!(banner.lines().count() <= 5);
+    }
+
+    #[test]
+    fn no_banner_flag_suppresses_output() {
+        let args = parse_cli(&["stellardbg", "--no-banner"]);
+        assert!(!should_show_banner_with(&args, true, None));
+    }
+
+    #[test]
+    fn no_banner_env_var_suppresses_output() {
+        let args = parse_cli(&["stellardbg"]);
+        assert!(!should_show_banner_with(&args, true, Some("1")));
+        assert!(!should_show_banner_with(&args, true, Some("true")));
+        assert!(!should_show_banner_with(&args, true, Some("TRUE")));
+    }
+
+    #[test]
+    fn non_interactive_output_suppresses_banner() {
+        let args = parse_cli(&["stellardbg"]);
+        assert!(!should_show_banner_with(&args, false, None));
+    }
+
+    #[test]
+    fn interactive_output_shows_banner_when_not_suppressed() {
+        let args = parse_cli(&["stellardbg"]);
+        assert!(should_show_banner_with(&args, true, None));
+    }
+}

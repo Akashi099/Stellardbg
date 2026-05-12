@@ -1,0 +1,15 @@
+[package]
+name = "mock-usage"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = "22.0.0"
+
+[dev-dependencies]
+stellardbg-mock = { path = "../../crates/stellardbg-mock" }
+serde_json = "1.0"
